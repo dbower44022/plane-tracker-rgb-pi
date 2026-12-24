@@ -31,13 +31,14 @@ set -uo pipefail
 
 APP="$HOME/its-a-plane-python"
 LOGOS="$HOME/logos"
+ICONS="$HOME/icons"
 STATE="$HOME/.planespotter-update"
 SRC="$STATE/src"
 DEPLOYED="$STATE/deployed-commit"
 BAD="$STATE/bad-commit"
 URL_FILE="$STATE/healthcheck-url"
 LOG="$STATE/update.log"
-BRANCH="release"
+BRANCH="${UPDATE_BRANCH:-release}"   # override only for tests
 SERVICE="its-a-plane"
 SETTLE="${SETTLE:-180}"
 SUBDIR="its-a-plane-python"
@@ -156,6 +157,15 @@ while IFS=$'\t' read -r status path; do
       if [[ $status != D ]]; then
         mkdir -p "$LOGOS"
         cp -p "$SRC/$path" "$LOGOS/$(basename "$path")"
+      fi
+      ;;
+    icons/*)
+      rel="${path#icons/}"
+      if [[ $status == D ]]; then
+        rm -f "$ICONS/$rel"
+      else
+        mkdir -p "$(dirname "$ICONS/$rel")"
+        cp -p "$SRC/$path" "$ICONS/$rel"
       fi
       ;;
     updater/*)
