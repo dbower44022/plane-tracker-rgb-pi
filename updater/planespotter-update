@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# planespotter-update — daily self-update of the plane tracker.
+#
+# Run once a day by planespotter-update.timer, as the display's own user.
+# Follows the `release` branch of https://github.com/dbower44022/plane-tracker-rgb-pi.
+#
+# What it does, in order:
+#   1. Fetches `release`. If it names the commit already installed, it checks the
+#      tracker is running and reports success.
+#   2. Otherwise it copies the running install (~/its-a-plane-python) to a new
+#      folder beside it and lays over that copy only the files the new release
+#      changed. Settings, keys, caches and counters are therefore kept.
+#   3. Runs setup/update-hook.sh from the new release, if that release changed it
+#      (for example to install a new Python package).
+#   4. Swaps the new folder in, restarts the tracker and waits SETTLE seconds.
+#   5. Healthy (service running, no restarts, web page answering): records the new
+#      commit and reports success. Not healthy: swaps the previous folder back,
+#      restarts, marks the commit bad so it is not tried again, and reports failure.
+#
+# Each run reports to a check-in service when ~/.planespotter-update/healthcheck-url
+# holds the display's private check-in address. Without that file it only logs.
+#
+# Files, all under ~/.planespotter-update:
+#   src/              git clone of the fork, detached at the installed commit
+#   deployed-commit   the commit now installed
+#   bad-commit        the last commit that failed its health check (skipped)
+#   healthcheck-url   private check-in address (never in the repository)
+#   update.log        this script's log, last 2,000 lines kept
+
+set -uo pipefail
+
+APP="$HOME/its-a-plane-python"
+LOGOS="$HOME/logos"
+STATE="$HOME/.planespotter-update"
+SRC="$STATE/src"
+DEPLOYED="$STATE/deployed-commit"
+BAD="$STATE/bad-commit"
+URL_FILE="$STATE/healthcheck-url"
+LOG="$STATE/update.log"
+BRANCH="release"
+SERVICE="its-a-plane"
+SETTLE="${SETTLE:-180}"
+SUBDIR="its-a-plane-python"
+
+mkdir -p "$STATE"
+REPORT=""
+
+log() {
+  local line
+  line="$(date '+%Y-%m-%d %H:%M:%S') $*"
+  echo "$line"
+  echo "$line" >>"$LOG"
+  REPORT+="$line"$'\n'
+}
+
+ping_service() {  # $1 = "" for success, "/fail", or "/start"
+  [[ -s $URL_FILE ]] || return 0
+  local url
+  url="$(head -n1 "$URL_FILE")"
+  curl -fsS -m 15 --retry 3 -o /dev/null --data-raw "$REPORT" "${url}$1" \
+    || echo "check-in to the service failed" >>"$LOG"
+}
+
+trim_log() {
+  [[ -f $LOG ]] || return 0
+  tail -n 2000 "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+}
+
+finish() {  # $1 = 0 success, 1 failure
+  trim_log
+  if [[ $1 -eq 0 ]]; then ping_service ""; else ping_service "/fail"; fi
+  exit "$1"
+}
+
+fail() {
+  log "FAILED: $*"
+  finish 1
+}
+
+restarts() { systemctl show -p NRestarts --value "$SERVICE" 2>/dev/null || echo 0; }
+
+healthy() {  # waits SETTLE seconds, then checks the tracker
+  local before after code
+  before="$(restarts)"
+  sleep "$SETTLE"
+  after="$(restarts)"
+  if ! systemctl is-active --quiet "$SERVICE"; then
+    log "health: service $SERVICE is not running"; return 1
+  fi
+  if [[ $after != "$before" ]]; then
+    log "health: service restarted $((after - before)) time(s) in ${SETTLE}s"; return 1
+  fi
+  code="$(curl -s -o /dev/null -m 10 -w '%{http_code}' http://127.0.0.1:8080/ || true)"
+  if [[ $code == 000 ]]; then
+    log "health: web page on port 8080 is not answering"; return 1
+  fi
+  log "health: running, no restarts, web page answered ($code)"
+  return 0
+}
+
+restart_tracker() { sudo -n /usr/bin/systemctl restart "$SERVICE"; }
+
+tracker_log_tail() {
+  log "last lines of the tracker's log:"
+  local t
+  t="$(journalctl -u "$SERVICE" -n 25 --no-pager 2>/dev/null || sudo -n journalctl -u "$SERVICE" -n 25 --no-pager 2>/dev/null)"
+  REPORT+="$t"$'\n'
+  echo "$t" >>"$LOG"
+}
+
+# ---- 1. fetch ---------------------------------------------------------------
+ping_service "/start"
+[[ -d $SRC/.git || -f $SRC/.git ]] || fail "no source clone at $SRC; run install-updater.sh"
+[[ -s $DEPLOYED ]] || fail "no $DEPLOYED; run install-updater.sh"
+OLD="$(cat "$DEPLOYED")"
+
+git -C "$SRC" fetch -q origin "$BRANCH" || fail "could not fetch $BRANCH from GitHub"
+NEW="$(git -C "$SRC" rev-parse FETCH_HEAD)"
+
+if [[ $NEW == "$OLD" ]]; then
+  if systemctl is-active --quiet "$SERVICE"; then
+    log "up to date at ${OLD:0:7}; tracker running"
+    finish 0
+  fi
+  fail "up to date at ${OLD:0:7}, but the tracker is not running"
+fi
+
+if [[ -s $BAD && $(cat "$BAD") == "$NEW" ]]; then
+  fail "release ${NEW:0:7} failed its health check before; still on ${OLD:0:7}. Push a fixed release."
+fi
+
+log "update ${OLD:0:7} -> ${NEW:0:7}"
+
+# ---- 2. build the new install beside the running one ----------------------------
+git -C "$SRC" checkout -q --detach "$NEW" || fail "could not check out ${NEW:0:7}"
+rm -rf "$APP.new"
+cp -a "$APP" "$APP.new" || fail "could not copy $APP"
+
+CHANGED=0
+UPDATER_CHANGED=0
+HOOK_CHANGED=0
+while IFS=$'\t' read -r status path; do
+  case "$path" in
+    "$SUBDIR"/*)
+      rel="${path#"$SUBDIR"/}"
+      if [[ $status == D ]]; then
+        rm -f "$APP.new/$rel"
+      else
+        mkdir -p "$(dirname "$APP.new/$rel")"
+        cp -p "$SRC/$path" "$APP.new/$rel" || fail "could not copy $path"
+      fi
+      [[ $rel == setup/update-hook.sh ]] && HOOK_CHANGED=1
+      CHANGED=$((CHANGED + 1))
+      ;;
+    logo/*|logo2/*)
+      if [[ $status != D ]]; then
+        mkdir -p "$LOGOS"
+        cp -p "$SRC/$path" "$LOGOS/$(basename "$path")"
+      fi
+      ;;
+    updater/*)
+      UPDATER_CHANGED=1
+      ;;
+  esac
+done < <(git -C "$SRC" diff --no-renames --name-status "$OLD" "$NEW")
+log "files changed in the tracker: $CHANGED"
+
+# ---- 3. hook ---------------------------------------------------------------
+if [[ $HOOK_CHANGED -eq 1 && -f $APP.new/setup/update-hook.sh ]]; then
+  log "running setup/update-hook.sh"
+  if ! bash "$APP.new/setup/update-hook.sh" >>"$LOG" 2>&1; then
+    rm -rf "$APP.new"
+    git -C "$SRC" checkout -q --detach "$OLD"
+    fail "update-hook.sh failed; nothing installed, still on ${OLD:0:7}"
+  fi
+fi
+
+# ---- 4. swap and restart -----------------------------------------------------
+rm -rf "$APP.prev"
+mv "$APP" "$APP.prev" || fail "could not move the running install aside"
+if ! mv "$APP.new" "$APP"; then
+  mv "$APP.prev" "$APP"
+  fail "could not move the new install into place; still on ${OLD:0:7}"
+fi
+restart_tracker || log "restart command failed"
+
+# ---- 5. check, keep or roll back --------------------------------------------
+if healthy; then
+  echo "$NEW" >"$DEPLOYED"
+  rm -f "$BAD"
+  log "installed ${NEW:0:7}"
+  if [[ $UPDATER_CHANGED -eq 1 ]]; then
+    install -m 755 "$SRC/updater/planespotter-update" "$HOME/.local/bin/planespotter-update.new" \
+      && mv "$HOME/.local/bin/planespotter-update.new" "$HOME/.local/bin/planespotter-update" \
+      && log "updater replaced by the release's copy"
+  fi
+  finish 0
+fi
+
+tracker_log_tail
+log "rolling back to ${OLD:0:7}"
+echo "$NEW" >"$BAD"
+rm -rf "$APP.failed"
+mv "$APP" "$APP.failed"
+mv "$APP.prev" "$APP"
+git -C "$SRC" checkout -q --detach "$OLD"
+restart_tracker || log "restart command failed"
+if healthy; then
+  fail "release ${NEW:0:7} failed its health check; rolled back to ${OLD:0:7}, which is running"
+fi
+fail "release ${NEW:0:7} failed; rolled back to ${OLD:0:7}, but it is NOT running either"
