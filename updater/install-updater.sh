@@ -61,8 +61,7 @@ install -m 755 "$HERE/planespotter-update" "$BIN"
 
 if [[ -n $URL ]]; then
   echo "==> check-in address"
-  umask 077
-  printf '%s\n' "$URL" >"$STATE/healthcheck-url"
+  ( umask 077; printf '%s\n' "$URL" >"$STATE/healthcheck-url" )
   chmod 600 "$STATE/healthcheck-url"
 fi
 
