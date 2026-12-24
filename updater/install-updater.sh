@@ -86,6 +86,7 @@ Description=Run the planespotter update once a day
 
 [Timer]
 OnCalendar=*-*-* 03:30
+OnBootSec=5min
 RandomizedDelaySec=30min
 Persistent=true
 

@@ -24,6 +24,9 @@
 #   src/              git clone of the fork, detached at the installed commit
 #   deployed-commit   the commit now installed
 #   bad-commit        the last commit that failed its health check (skipped)
+#   in-progress       "OLD NEW" while an update is being swapped in and checked;
+#                     if the Pi restarts then, the next run (5 to 35 minutes after boot)
+#                     puts the previous install back
 #   healthcheck-url   private check-in address (never in the repository)
 #   update.log        this script's log, last 2,000 lines kept
 
@@ -36,6 +39,7 @@ STATE="$HOME/.planespotter-update"
 SRC="$STATE/src"
 DEPLOYED="$STATE/deployed-commit"
 BAD="$STATE/bad-commit"
+INPROG="$STATE/in-progress"
 URL_FILE="$STATE/healthcheck-url"
 LOG="$STATE/update.log"
 BRANCH="${UPDATE_BRANCH:-release}"   # override only for tests
@@ -113,6 +117,27 @@ tracker_log_tail() {
 ping_service "/start"
 [[ -d $SRC/.git || -f $SRC/.git ]] || fail "no source clone at $SRC; run install-updater.sh"
 [[ -s $DEPLOYED ]] || fail "no $DEPLOYED; run install-updater.sh"
+
+# An update interrupted by a restart of the Pi: finish it or undo it.
+if [[ -s $INPROG ]]; then
+  read -r P_OLD P_NEW <"$INPROG"
+  if [[ $(cat "$DEPLOYED") == "$P_NEW" ]]; then
+    rm -f "$INPROG"   # it had finished; only the marker was left
+  else
+    log "the update ${P_OLD:0:7} -> ${P_NEW:0:7} was interrupted (the Pi restarted during it)"
+    if [[ -d $APP.prev ]]; then
+      if [[ -d $APP ]]; then rm -rf "$APP.failed"; mv "$APP" "$APP.failed"; fi
+      mv "$APP.prev" "$APP"
+    fi
+    git -C "$SRC" checkout -q --detach "$P_OLD"
+    rm -f "$INPROG"
+    restart_tracker || log "restart command failed"
+    if healthy; then
+      fail "interrupted update undone; ${P_OLD:0:7} is running. It is tried again at the next daily run."
+    fi
+    fail "interrupted update undone, but ${P_OLD:0:7} is NOT running"
+  fi
+fi
 OLD="$(cat "$DEPLOYED")"
 
 git -C "$SRC" fetch -q origin "$BRANCH" || fail "could not fetch $BRANCH from GitHub"
@@ -148,7 +173,12 @@ while IFS=$'\t' read -r status path; do
         rm -f "$APP.new/$rel"
       else
         mkdir -p "$(dirname "$APP.new/$rel")"
-        cp -p "$SRC/$path" "$APP.new/$rel" || fail "could not copy $path"
+        if [[ -e $APP.new/$rel ]]; then
+          # plain cp onto an existing file keeps that file's permissions
+          cp "$SRC/$path" "$APP.new/$rel" || fail "could not copy $path"
+        else
+          cp -p "$SRC/$path" "$APP.new/$rel" || fail "could not copy $path"
+        fi
       fi
       [[ $rel == setup/update-hook.sh ]] && HOOK_CHANGED=1
       CHANGED=$((CHANGED + 1))
@@ -174,6 +204,8 @@ while IFS=$'\t' read -r status path; do
   esac
 done < <(git -C "$SRC" diff --no-renames --name-status "$OLD" "$NEW")
 log "files changed in the tracker: $CHANGED"
+chmod +x "$APP.new/its-a-plane.py"   # the service runs it directly, as install.sh set up
+[[ -x $APP.new/its-a-plane.py ]] || fail "its-a-plane.py is not executable in the new install"
 
 # ---- 3. hook ---------------------------------------------------------------
 if [[ $HOOK_CHANGED -eq 1 && -f $APP.new/setup/update-hook.sh ]]; then
@@ -187,9 +219,11 @@ fi
 
 # ---- 4. swap and restart -----------------------------------------------------
 rm -rf "$APP.prev"
-mv "$APP" "$APP.prev" || fail "could not move the running install aside"
+echo "$OLD $NEW" >"$INPROG"
+mv "$APP" "$APP.prev" || { rm -f "$INPROG"; fail "could not move the running install aside"; }
 if ! mv "$APP.new" "$APP"; then
   mv "$APP.prev" "$APP"
+  rm -f "$INPROG"
   fail "could not move the new install into place; still on ${OLD:0:7}"
 fi
 restart_tracker || log "restart command failed"
@@ -197,7 +231,7 @@ restart_tracker || log "restart command failed"
 # ---- 5. check, keep or roll back --------------------------------------------
 if healthy; then
   echo "$NEW" >"$DEPLOYED"
-  rm -f "$BAD"
+  rm -f "$INPROG" "$BAD"
   log "installed ${NEW:0:7}"
   if [[ $UPDATER_CHANGED -eq 1 ]]; then
     install -m 755 "$SRC/updater/planespotter-update" "$HOME/.local/bin/planespotter-update.new" \
@@ -214,6 +248,7 @@ rm -rf "$APP.failed"
 mv "$APP" "$APP.failed"
 mv "$APP.prev" "$APP"
 git -C "$SRC" checkout -q --detach "$OLD"
+rm -f "$INPROG"
 restart_tracker || log "restart command failed"
 if healthy; then
   fail "release ${NEW:0:7} failed its health check; rolled back to ${OLD:0:7}, which is running"
